@@ -6,7 +6,9 @@ The Trivy Security Scan workflow runs for pull requests targeting main, pushes t
 - The image job builds the Dockerfile, starts the application on runner loopback, checks the product API, then removes the test container.
 - Trivy checks the image for OS/library vulnerabilities, supported misconfigurations, secrets, and license metadata. License records alone do not indicate a compliance violation.
 - JSON, SARIF, and a CycloneDX SBOM are retained in the trivy-image-reports artifact for 14 days. The central job also retains its dependency SARIF report.
-- SARIF findings are published to Security and quality > Code scanning with separate dependency and image categories. PR-only findings may require selecting the PR reference rather than the default branch.
+- In this Actions-only demonstration, dependency and image SARIF reports remain downloadable artifacts but are not uploaded to Code Scanning. Existing dashboard alerts are not deleted.
+- A separate read-only-permission job generates an isolated lodash 4.17.20 lockfile on the runner, scans its metadata, and displays vulnerability details on the Actions summary and in the trivy-actions-only-demo artifact. It does not add the dependency to the Java application or execute its code.
+- Trivy execution and these reports do not require GHAS. Publishing SARIF into Code Scanning is a separate feature with repository eligibility requirements. This public-repository demo does not disable GitHub's security services or emulate a private repository without Code Security.
 - Container image artifact URIs are percent-encoded in SARIF so the image tag colon is not interpreted as a URI scheme by GitHub. These locations identify image contents, not necessarily source files in the repository; the JSON report retains original targets.
 
 Vulnerability findings do not fail these scans (exit code zero). Build, scanner, upload, and infrastructure errors can still fail a job. Existing repository rules are unchanged.

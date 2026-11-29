@@ -20,7 +20,7 @@ jobs:
     name: Repository dependencies
     uses: schmidt-security-lab/security-workflows/.github/workflows/trivy.yml@514f3f68c8b26e30340dd328919fe35131109ac8
     with:
-      publish-sarif: true
+      publish-sarif: false
       prepare-maven: true
 
   image:
@@ -118,8 +118,57 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish image findings to Code Scanning
-        uses: github/codeql-action/upload-sarif@v4
+  actions-only-demo:
+    name: Trivy findings in Actions only
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Create isolated vulnerable dependency metadata
+        shell: bash
+        run: |
+          mkdir -p /tmp/trivy-demo
+          cd /tmp/trivy-demo
+          printf '%s\n' '{"name":"trivy-actions-only-demo","version":"1.0.0","private":true,"dependencies":{"lodash":"4.17.20"}}' > package.json
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
         with:
-          sarif_file: trivy-reports/image.sarif
-          category: trivy-image
+          version: v0.76.2
+          cache: true
+
+      - name: Scan the isolated fixture
+        shell: bash
+        run: |
+          mkdir -p actions-only-reports
+          trivy fs --timeout 10m --scanners vuln --format json --output actions-only-reports/fixture.json --exit-code 0 /tmp/trivy-demo
+          trivy convert --format table actions-only-reports/fixture.json | tee actions-only-reports/fixture.txt
+
+      - name: Show vulnerabilities directly on the Actions summary
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+          report = json.loads(Path("actions-only-reports/fixture.json").read_text())
+          findings = [v for r in report.get("Results", []) for v in r.get("Vulnerabilities", [])]
+          if not findings:
+              raise RuntimeError("The demonstration expected known vulnerable dependency findings")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write("## Trivy findings — Actions only\n\n")
+              out.write("The fixture exists only on the runner and is not installed in the application image. No SARIF is uploaded to Code Scanning by this workflow.\n\n")
+              out.write(f"**{len(findings)} vulnerability occurrences detected.**\n\n")
+              out.write("| Package | Installed | Severity | Vulnerability | Fixed versions |\n|---|---|---|---|---|\n")
+              for v in findings:
+                  values = [v.get(k, "") for k in ("PkgName", "InstalledVersion", "Severity", "VulnerabilityID", "FixedVersion")]
+                  out.write("| " + " | ".join(str(x).replace("|", "\\|").replace("\n", " ") for x in values) + " |\n")
+
+      - name: Downloadable demonstration reports
+        if: ${{ !cancelled() && hashFiles('actions-only-reports/*') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-actions-only-demo
+          path: actions-only-reports/
+          if-no-files-found: error
+          retention-days: 14
