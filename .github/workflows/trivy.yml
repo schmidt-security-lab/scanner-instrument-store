@@ -1,0 +1,125 @@
+name: Trivy Security Scan
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: trivy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependencies:
+    name: Repository dependencies
+    uses: schmidt-security-lab/security-workflows/.github/workflows/trivy.yml@514f3f68c8b26e30340dd328919fe35131109ac8
+    with:
+      publish-sarif: true
+      prepare-maven: true
+
+  image:
+    name: Build, smoke test and scan Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build local image
+        run: docker build --tag scanner-instrument-store:trivy-ci .
+
+      - name: Smoke test the application
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --name scanner-smoke --publish 127.0.0.1:8092:8080 scanner-instrument-store:trivy-ci
+          trap 'docker logs scanner-smoke; docker rm -f scanner-smoke' EXIT
+          ready=false
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent --show-error --connect-timeout 2 --max-time 5 http://127.0.0.1:8092/api/products --output /tmp/products.json; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          python3 -c 'import json; data=json.load(open("/tmp/products.json")); assert isinstance(data,list) and len(data)>0; print("Product API smoke test passed")'
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+        with:
+          version: v0.76.2
+          cache: true
+
+      - name: Scan image and create reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p trivy-reports
+          trivy image --timeout 20m --scanners vuln,misconfig,secret,license --image-config-scanners misconfig,secret --format json --output trivy-reports/image.json --exit-code 0 scanner-instrument-store:trivy-ci
+          trivy convert --format sarif --output trivy-reports/image.sarif trivy-reports/image.json
+          trivy convert --format cyclonedx --output trivy-reports/image-sbom.cdx.json trivy-reports/image.json
+
+      - name: Normalize image artifact URIs for GitHub SARIF ingestion
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          from urllib.parse import quote
+
+          path = Path("trivy-reports/image.sarif")
+          report = json.loads(path.read_text())
+          def normalize(node):
+              if isinstance(node, dict):
+                  location = node.get("artifactLocation")
+                  if isinstance(location, dict):
+                      uri = location.get("uri", "")
+                      if uri.startswith("scanner-instrument-store:"):
+                          location["uri"] = quote(uri, safe="/.-_~")
+                  for value in node.values():
+                      normalize(value)
+              elif isinstance(node, list):
+                  for value in node:
+                      normalize(value)
+          normalize(report)
+          path.write_text(json.dumps(report))
+
+      - name: Summarize vulnerabilities separately from other findings
+        shell: python
+        run: |
+          import collections, json, os
+          from pathlib import Path
+          report = json.loads(Path("trivy-reports/image.json").read_text())
+          results = report.get("Results", [])
+          counts = collections.Counter(v.get("Severity", "UNKNOWN") for r in results for v in r.get("Vulnerabilities", []))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write("## Trivy image scan\n\n")
+              out.write(f"Vulnerability occurrences: **{sum(counts.values())}**\n\n")
+              for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"):
+                  out.write(f"- {severity}: {counts[severity]}\n")
+              for key in ("Misconfigurations", "Secrets", "Licenses"):
+                  out.write(f"- {key} records: {sum(len(r.get(key, [])) for r in results)}\n")
+              out.write("\nFindings are informational; scanner or build errors still fail the job. License records are not automatically policy violations. Download the reports for details.\n")
+
+      - name: Save image reports
+        if: ${{ !cancelled() && hashFiles('trivy-reports/*') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-image-reports
+          path: trivy-reports/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish image findings to Code Scanning
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-reports/image.sarif
+          category: trivy-image
