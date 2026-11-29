@@ -68,6 +68,30 @@ jobs:
           trivy convert --format sarif --output trivy-reports/image.sarif trivy-reports/image.json
           trivy convert --format cyclonedx --output trivy-reports/image-sbom.cdx.json trivy-reports/image.json
 
+      - name: Normalize image artifact URIs for GitHub SARIF ingestion
+        shell: python
+        run: |
+          import json
+          from pathlib import Path
+          from urllib.parse import quote
+
+          path = Path("trivy-reports/image.sarif")
+          report = json.loads(path.read_text())
+          def normalize(node):
+              if isinstance(node, dict):
+                  location = node.get("artifactLocation")
+                  if isinstance(location, dict):
+                      uri = location.get("uri", "")
+                      if uri.startswith("scanner-instrument-store:"):
+                          location["uri"] = quote(uri, safe="/.-_~")
+                  for value in node.values():
+                      normalize(value)
+              elif isinstance(node, list):
+                  for value in node:
+                      normalize(value)
+          normalize(report)
+          path.write_text(json.dumps(report))
+
       - name: Summarize vulnerabilities separately from other findings
         shell: python
         run: |
