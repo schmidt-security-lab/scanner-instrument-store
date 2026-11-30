@@ -199,37 +199,69 @@ jobs:
             const dependency = read('reports/trivy-dependency-report/trivy-results.sarif');
             const image = read('reports/trivy-image-reports/image.json');
             const fixture = read('reports/trivy-actions-only-demo/fixture.json');
-            const vulnerabilities = report => (report.Results || []).flatMap(r => r.Vulnerabilities || []);
+            const vulnerabilities = report => (report.Results || []).flatMap(r => (r.Vulnerabilities || []).map(v => ({...v, target: r.Target})));
             const imageFindings = vulnerabilities(image);
             const fixtureFindings = vulnerabilities(fixture);
             const dependencyCount = (dependency.runs || []).reduce((n, r) => n + (r.results || []).length, 0);
             const cell = value => String(value ?? '').slice(0, 200)
               .replace(/[\r\n]/g, ' ').replace(/\|/g, '\\|')
               .replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;')
-              .replace(/\[/g, '&#91;').replace(/\]/g, '&#93;');
-            const table = findings => {
-              if (!findings.length) return 'No vulnerability findings detected in this scan.';
+              .replace(/\[/g, '&#91;').replace(/\]/g, '&#93;').replace(/`/g, '&#96;');
+            const icon = severity => ({CRITICAL:'🟣', HIGH:'🔴', MEDIUM:'🟠', LOW:'🟡', UNKNOWN:'⚪'}[severity] || '⚪');
+            const advisory = v => {
+              const label = cell(v.VulnerabilityID);
+              try {
+                const url = new URL(v.PrimaryURL);
+                if (url.protocol === 'https:' && ['avd.aquasec.com','nvd.nist.gov','github.com'].includes(url.hostname)) return `[${label}](${url.href.replace(/\(/g,'%28').replace(/\)/g,'%29')})`;
+              } catch {}
+              return label;
+            };
+            const findingsSection = findings => {
+              if (!findings.length) return '✅ **No known vulnerabilities detected in this scan.**';
               const rank = {CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, UNKNOWN: 4};
               const sorted = [...findings].sort((a,b) => (rank[a.Severity] ?? 5) - (rank[b.Severity] ?? 5));
-              const rows = sorted.slice(0, 30).map(v => '| ' + [v.PkgName, v.InstalledVersion, v.Severity, v.VulnerabilityID, v.FixedVersion || 'No fix listed'].map(cell).join(' | ') + ' |');
-              return ['| Package | Installed | Severity | Vulnerability | Fixed versions |',
-                '|---|---|---|---|---|', ...rows,
-                ...(sorted.length > 30 ? [`\nShowing 30 of ${sorted.length} occurrences. Download the full report for the rest.`] : [])].join('\n');
+              const displayed = sorted.slice(0, 20);
+              const rows = displayed.map((v,i) => `| **${i+1}** | ${icon(v.Severity)} ${cell(v.Severity)} | ${advisory(v)} | ${cell(v.PkgName)} | ${cell(v.InstalledVersion)} | ${cell(v.FixedVersion || 'No fix listed')} |`);
+              const details = displayed.map((v,i) => [
+                '<details>',
+                `<summary>${i+1}. ${icon(v.Severity)} ${cell(v.VulnerabilityID)} — ${cell(v.Title || v.PkgName)}</summary>`,
+                '',
+                `**Component:** ${cell(v.PkgName)}  `,
+                `**Detected version:** ${cell(v.InstalledVersion)}  `,
+                `**Fixed versions reported by Trivy:** ${cell(v.FixedVersion || 'No fix listed')}  `,
+                `**Scan target:** ${cell(v.target)}  `,
+                `**Advisory:** ${advisory(v)}`,
+                '',
+                cell(v.Description || v.Title || 'See the advisory for impact and remediation details.'),
+                '', '</details>'
+              ].join('\n'));
+              return ['| # | Severity | Vulnerability | Component | Installed | Fixed versions |',
+                '|:--:|---|---|---|---|---|', ...rows, '',
+                '#### Finding details', '', ...details,
+                ...(sorted.length > 20 ? [`\nShowing 20 of ${sorted.length} occurrences. Open the full report to review every finding.`] : [])].join('\n');
             };
-            const totals = findings => ['CRITICAL','HIGH','MEDIUM','LOW','UNKNOWN']
-              .map(s => `${s}: ${findings.filter(v => v.Severity === s).length}`).join(' · ');
+            const totals = findings => [
+              '| 🟣 Critical | 🔴 High | 🟠 Medium | 🟡 Low | ⚪ Unknown |',
+              '|:--:|:--:|:--:|:--:|:--:|',
+              '| ' + ['CRITICAL','HIGH','MEDIUM','LOW','UNKNOWN'].map(s => `**${findings.filter(v => v.Severity === s).length}**`).join(' | ') + ' |'
+            ].join('\n');
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const head = context.payload.pull_request.head.sha;
-            const body = [marker, '## Trivy security scan',
-              `Analyzed PR head: \`${head.slice(0, 7)}\`. [Actions run and full artifacts](${runUrl}).`,
-              '### Application scans',
-              `Repository dependency findings: **${dependencyCount}**. Image vulnerability occurrences: **${imageFindings.length}**. These scopes overlap; do not add the counts.`,
-              totals(imageFindings), table(imageFindings),
-              '### Isolated demonstration fixture — not part of the application',
-              `**${fixtureFindings.length} vulnerability occurrences** in runner-only dependency metadata. The vulnerable package is not added to the application or Docker image and its code is not executed.`,
-              totals(fixtureFindings), table(fixtureFindings),
-              'Findings are detected by Trivy; this comment is formatted and updated automatically by GitHub Actions. No GHAS/Code Scanning upload is used for this report. License inventory is excluded from the vulnerability tables.',
-              'This pilot is informational and does not introduce a merge-blocking rule. Build or scanner errors still fail their jobs.'
+            const body = [marker, '## 🛡️ Trivy · Security review',
+              '> [!NOTE]\n> **Informational mode.** This report does not enforce a merge gate.',
+              `**Analyzed commit:** \`${head.slice(0, 7)}\` · [View analysis and download reports ↗](${runUrl})`,
+              '### 📦 Application overview',
+              '| Analysis | Vulnerability occurrences |\n|---|:--:|\n' +
+                `| Repository dependencies | **${dependencyCount}** |\n| Docker image | **${imageFindings.length}** |`,
+              'Dependency and image scopes overlap; their counts must not be added together.',
+              totals(imageFindings), findingsSection(imageFindings),
+              '---',
+              `### 🧪 Demonstration · ${fixtureFindings.length} findings`,
+              '> [!IMPORTANT]\n> **Test fixture only.** These findings belong to dependency metadata generated on the runner. The vulnerable package is not included in the application or Docker image, and its code is not executed.',
+              totals(fixtureFindings), findingsSection(fixtureFindings),
+              '---',
+              `[📋 Full analysis, logs and downloadable reports](${runUrl})`,
+              '<sub>Detected by Trivy · Published automatically by GitHub Actions · This comment is updated on subsequent successful PR scans. License inventory is kept in the artifacts and is excluded from these vulnerability tables. No Code Scanning upload is used.</sub>'
             ].join('\n\n');
             const current = await github.rest.pulls.get({...context.repo, pull_number: context.issue.number});
             if (current.data.head.sha !== head || current.data.state !== 'open') {
