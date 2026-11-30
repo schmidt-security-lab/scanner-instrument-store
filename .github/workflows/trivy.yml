@@ -20,7 +20,7 @@ jobs:
     name: Repository dependencies
     uses: schmidt-security-lab/security-workflows/.github/workflows/trivy.yml@514f3f68c8b26e30340dd328919fe35131109ac8
     with:
-      publish-sarif: true
+      publish-sarif: false
       prepare-maven: true
 
   image:
@@ -118,8 +118,127 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish image findings to Code Scanning
-        uses: github/codeql-action/upload-sarif@v4
+  actions-only-demo:
+    name: Trivy findings in Actions only
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Create isolated vulnerable dependency metadata
+        shell: bash
+        run: |
+          mkdir -p /tmp/trivy-demo
+          cd /tmp/trivy-demo
+          printf '%s\n' '{"name":"trivy-actions-only-demo","version":"1.0.0","private":true,"dependencies":{"lodash":"4.17.20"}}' > package.json
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
         with:
-          sarif_file: trivy-reports/image.sarif
-          category: trivy-image
+          version: v0.76.2
+          cache: true
+
+      - name: Scan the isolated fixture
+        shell: bash
+        run: |
+          mkdir -p actions-only-reports
+          trivy fs --timeout 10m --scanners vuln --format json --output actions-only-reports/fixture.json --exit-code 0 /tmp/trivy-demo
+          trivy convert --format table actions-only-reports/fixture.json | tee actions-only-reports/fixture.txt
+
+      - name: Show vulnerabilities directly on the Actions summary
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+          report = json.loads(Path("actions-only-reports/fixture.json").read_text())
+          findings = [v for r in report.get("Results", []) for v in r.get("Vulnerabilities", [])]
+          if not findings:
+              raise RuntimeError("The demonstration expected known vulnerable dependency findings")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write("## Trivy findings — Actions only\n\n")
+              out.write("The fixture exists only on the runner and is not installed in the application image. No SARIF is uploaded to Code Scanning by this workflow.\n\n")
+              out.write(f"**{len(findings)} vulnerability occurrences detected.**\n\n")
+              out.write("| Package | Installed | Severity | Vulnerability | Fixed versions |\n|---|---|---|---|---|\n")
+              for v in findings:
+                  values = [v.get(k, "") for k in ("PkgName", "InstalledVersion", "Severity", "VulnerabilityID", "FixedVersion")]
+                  out.write("| " + " | ".join(str(x).replace("|", "\\|").replace("\n", " ") for x in values) + " |\n")
+
+      - name: Downloadable demonstration reports
+        if: ${{ !cancelled() && hashFiles('actions-only-reports/*') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-actions-only-demo
+          path: actions-only-reports/
+          if-no-files-found: error
+          retention-days: 14
+
+  pr-comment:
+    name: Publish Trivy PR comment
+    needs: [dependencies, image, actions-only-demo]
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - name: Download scan reports from this run
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: trivy-*
+          path: reports
+
+      - name: Create or update the bot comment
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- trivy-pr-report -->';
+            const read = path => JSON.parse(fs.readFileSync(path, 'utf8'));
+            const dependency = read('reports/trivy-dependency-report/trivy-results.sarif');
+            const image = read('reports/trivy-image-reports/image.json');
+            const fixture = read('reports/trivy-actions-only-demo/fixture.json');
+            const vulnerabilities = report => (report.Results || []).flatMap(r => r.Vulnerabilities || []);
+            const imageFindings = vulnerabilities(image);
+            const fixtureFindings = vulnerabilities(fixture);
+            const dependencyCount = (dependency.runs || []).reduce((n, r) => n + (r.results || []).length, 0);
+            const cell = value => String(value ?? '').slice(0, 200)
+              .replace(/[\r\n]/g, ' ').replace(/\|/g, '\\|')
+              .replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;')
+              .replace(/\[/g, '&#91;').replace(/\]/g, '&#93;');
+            const table = findings => {
+              if (!findings.length) return 'No vulnerability findings detected in this scan.';
+              const rank = {CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, UNKNOWN: 4};
+              const sorted = [...findings].sort((a,b) => (rank[a.Severity] ?? 5) - (rank[b.Severity] ?? 5));
+              const rows = sorted.slice(0, 30).map(v => '| ' + [v.PkgName, v.InstalledVersion, v.Severity, v.VulnerabilityID, v.FixedVersion || 'No fix listed'].map(cell).join(' | ') + ' |');
+              return ['| Package | Installed | Severity | Vulnerability | Fixed versions |',
+                '|---|---|---|---|---|', ...rows,
+                ...(sorted.length > 30 ? [`\nShowing 30 of ${sorted.length} occurrences. Download the full report for the rest.`] : [])].join('\n');
+            };
+            const totals = findings => ['CRITICAL','HIGH','MEDIUM','LOW','UNKNOWN']
+              .map(s => `${s}: ${findings.filter(v => v.Severity === s).length}`).join(' · ');
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const head = context.payload.pull_request.head.sha;
+            const body = [marker, '## Trivy security scan',
+              `Analyzed PR head: \`${head.slice(0, 7)}\`. [Actions run and full artifacts](${runUrl}).`,
+              '### Application scans',
+              `Repository dependency findings: **${dependencyCount}**. Image vulnerability occurrences: **${imageFindings.length}**. These scopes overlap; do not add the counts.`,
+              totals(imageFindings), table(imageFindings),
+              '### Isolated demonstration fixture — not part of the application',
+              `**${fixtureFindings.length} vulnerability occurrences** in runner-only dependency metadata. The vulnerable package is not added to the application or Docker image and its code is not executed.`,
+              totals(fixtureFindings), table(fixtureFindings),
+              'Findings are detected by Trivy; this comment is formatted and updated automatically by GitHub Actions. No GHAS/Code Scanning upload is used for this report. License inventory is excluded from the vulnerability tables.',
+              'This pilot is informational and does not introduce a merge-blocking rule. Build or scanner errors still fail their jobs.'
+            ].join('\n\n');
+            const current = await github.rest.pulls.get({...context.repo, pull_number: context.issue.number});
+            if (current.data.head.sha !== head || current.data.state !== 'open') {
+              core.notice('Skipping comment because this run is outdated or the PR is closed.');
+              return;
+            }
+            const comments = await github.paginate(github.rest.issues.listComments, {...context.repo, issue_number: context.issue.number, per_page: 100});
+            const existing = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker));
+            const response = existing
+              ? await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body})
+              : await github.rest.issues.createComment({...context.repo, issue_number: context.issue.number, body});
+            core.notice(`${existing ? 'Updated' : 'Created'} Trivy report: ${response.data.html_url}`);
