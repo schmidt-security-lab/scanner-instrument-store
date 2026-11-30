@@ -172,3 +172,73 @@ jobs:
           path: actions-only-reports/
           if-no-files-found: error
           retention-days: 14
+
+  pr-comment:
+    name: Publish Trivy PR comment
+    needs: [dependencies, image, actions-only-demo]
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - name: Download scan reports from this run
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: trivy-*
+          path: reports
+
+      - name: Create or update the bot comment
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- trivy-pr-report -->';
+            const read = path => JSON.parse(fs.readFileSync(path, 'utf8'));
+            const dependency = read('reports/trivy-dependency-report/trivy-results.sarif');
+            const image = read('reports/trivy-image-reports/image.json');
+            const fixture = read('reports/trivy-actions-only-demo/fixture.json');
+            const vulnerabilities = report => (report.Results || []).flatMap(r => r.Vulnerabilities || []);
+            const imageFindings = vulnerabilities(image);
+            const fixtureFindings = vulnerabilities(fixture);
+            const dependencyCount = (dependency.runs || []).reduce((n, r) => n + (r.results || []).length, 0);
+            const cell = value => String(value ?? '').slice(0, 200)
+              .replace(/[\r\n]/g, ' ').replace(/\|/g, '\\|')
+              .replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/@/g, '&#64;')
+              .replace(/\[/g, '&#91;').replace(/\]/g, '&#93;');
+            const table = findings => {
+              if (!findings.length) return 'No vulnerability findings detected in this scan.';
+              const rank = {CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, UNKNOWN: 4};
+              const sorted = [...findings].sort((a,b) => (rank[a.Severity] ?? 5) - (rank[b.Severity] ?? 5));
+              const rows = sorted.slice(0, 30).map(v => '| ' + [v.PkgName, v.InstalledVersion, v.Severity, v.VulnerabilityID, v.FixedVersion || 'No fix listed'].map(cell).join(' | ') + ' |');
+              return ['| Package | Installed | Severity | Vulnerability | Fixed versions |',
+                '|---|---|---|---|---|', ...rows,
+                ...(sorted.length > 30 ? [`\nShowing 30 of ${sorted.length} occurrences. Download the full report for the rest.`] : [])].join('\n');
+            };
+            const totals = findings => ['CRITICAL','HIGH','MEDIUM','LOW','UNKNOWN']
+              .map(s => `${s}: ${findings.filter(v => v.Severity === s).length}`).join(' · ');
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const head = context.payload.pull_request.head.sha;
+            const body = [marker, '## Trivy security scan',
+              `Analyzed PR head: \`${head.slice(0, 7)}\`. [Actions run and full artifacts](${runUrl}).`,
+              '### Application scans',
+              `Repository dependency findings: **${dependencyCount}**. Image vulnerability occurrences: **${imageFindings.length}**. These scopes overlap; do not add the counts.`,
+              totals(imageFindings), table(imageFindings),
+              '### Isolated demonstration fixture — not part of the application',
+              `**${fixtureFindings.length} vulnerability occurrences** in runner-only dependency metadata. The vulnerable package is not added to the application or Docker image and its code is not executed.`,
+              totals(fixtureFindings), table(fixtureFindings),
+              'Findings are detected by Trivy; this comment is formatted and updated automatically by GitHub Actions. No GHAS/Code Scanning upload is used for this report. License inventory is excluded from the vulnerability tables.',
+              'This pilot is informational and does not introduce a merge-blocking rule. Build or scanner errors still fail their jobs.'
+            ].join('\n\n');
+            const current = await github.rest.pulls.get({...context.repo, pull_number: context.issue.number});
+            if (current.data.head.sha !== head || current.data.state !== 'open') {
+              core.notice('Skipping comment because this run is outdated or the PR is closed.');
+              return;
+            }
+            const comments = await github.paginate(github.rest.issues.listComments, {...context.repo, issue_number: context.issue.number, per_page: 100});
+            const existing = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker));
+            const response = existing
+              ? await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body})
+              : await github.rest.issues.createComment({...context.repo, issue_number: context.issue.number, body});
+            core.notice(`${existing ? 'Updated' : 'Created'} Trivy report: ${response.data.html_url}`);
